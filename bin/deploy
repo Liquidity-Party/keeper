@@ -1,0 +1,108 @@
+#!/bin/bash
+set -euo pipefail
+
+# bin/deploy — build the keeper locally and deploy it to a Debian VM as a
+# systemd service.
+#
+# Idempotent: the first run bootstraps a fresh box (installs node, creates the
+# `keeper` service user, installs the systemd unit, seeds the env file); every
+# run after that just ships a fresh build and restarts the service.
+#
+# Usage:
+#   bin/deploy user@host
+#   KEEPER_HOST=user@host bin/deploy
+#
+# The login user must be able to sudo. The wallet key lives ONLY on the VM, in
+# /etc/liqp-keeper.env (root-owned, chmod 600) — this script never copies your
+# local .env.
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$HERE"
+
+REMOTE_DIR=/opt/liqp-keeper
+ENV_FILE=/etc/liqp-keeper.env
+SERVICE=liqp-keeper
+SVC_USER=keeper
+STAGING=/tmp/liqp-keeper-deploy
+
+HOST="${1:-${KEEPER_HOST:-}}"
+if [[ -z "$HOST" ]]; then
+  echo "Usage: $(basename "$0") <user@host>   (or set KEEPER_HOST)" >&2
+  exit 1
+fi
+
+echo "==> Building locally"
+npm ci
+npm run build
+
+echo "==> Ensuring transfer prerequisites on $HOST"
+ssh "$HOST" "sudo apt-get update -qq && sudo apt-get install -y -qq rsync curl ca-certificates >/dev/null"
+
+echo "==> Shipping artifacts to $HOST:$STAGING"
+ssh "$HOST" "mkdir -p $STAGING"
+rsync -az --delete \
+  dist deployment package.json package-lock.json .env.example \
+  "$HOST:$STAGING/"
+
+echo "==> Installing on $HOST"
+# Quoted heredoc: nothing expands locally. Config is passed as positional args.
+ssh "$HOST" "sudo bash -s -- '$REMOTE_DIR' '$ENV_FILE' '$SERVICE' '$SVC_USER' '$STAGING'" <<'REMOTE'
+set -euo pipefail
+REMOTE_DIR="$1"; ENV_FILE="$2"; SERVICE="$3"; SVC_USER="$4"; STAGING="$5"
+
+# --- node 22 (NodeSource) -------------------------------------------------
+if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 20 ]; then
+  echo "    installing Node.js 22"
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
+  apt-get install -y -qq nodejs >/dev/null
+fi
+
+# --- service user ---------------------------------------------------------
+if ! id -u "$SVC_USER" >/dev/null 2>&1; then
+  echo "    creating service user $SVC_USER"
+  useradd --system --home-dir "$REMOTE_DIR" --shell /usr/sbin/nologin "$SVC_USER"
+fi
+
+# --- code -----------------------------------------------------------------
+mkdir -p "$REMOTE_DIR"
+rsync -a --delete \
+  "$STAGING/dist" "$STAGING/deployment" \
+  "$STAGING/package.json" "$STAGING/package-lock.json" \
+  "$REMOTE_DIR/"
+chown -R "$SVC_USER":"$SVC_USER" "$REMOTE_DIR"
+
+echo "    installing production dependencies"
+sudo -u "$SVC_USER" env HOME="$REMOTE_DIR" npm ci --omit=dev --prefix "$REMOTE_DIR" >/dev/null
+
+# --- systemd unit ---------------------------------------------------------
+install -m 644 "$STAGING/deployment/$SERVICE.service" "/etc/systemd/system/$SERVICE.service"
+systemctl daemon-reload
+systemctl enable "$SERVICE" >/dev/null 2>&1 || true
+
+# --- env file (seed once; never overwrite the real secrets) ---------------
+FRESH_ENV=0
+if [ ! -f "$ENV_FILE" ]; then
+  echo "    seeding $ENV_FILE from .env.example"
+  install -m 600 -o root -g root "$STAGING/.env.example" "$ENV_FILE"
+  FRESH_ENV=1
+fi
+
+# --- restart --------------------------------------------------------------
+if [ "$FRESH_ENV" -eq 1 ]; then
+  echo
+  echo "    !! $ENV_FILE was just seeded with placeholders."
+  echo "    !! Edit it (set RPC_WS_URL and PRIVATE_KEY), then run:"
+  echo "    !!     sudo systemctl restart $SERVICE"
+  echo "    !! Not starting now to avoid a crash loop on placeholder values."
+else
+  echo "    restarting $SERVICE"
+  systemctl restart "$SERVICE"
+fi
+
+rm -rf "$STAGING"
+REMOTE
+
+echo
+echo "==> Done. Useful commands on the VM:"
+echo "    sudo systemctl status $SERVICE"
+echo "    sudo journalctl -u $SERVICE -f"

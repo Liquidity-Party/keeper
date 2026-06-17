@@ -1,0 +1,28 @@
+{
+  "name": "liquidity-party-keeper",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Keeper service that flushes the PartyConcierge mint queue for Liquidity Party.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.6.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node --env-file=.env dist/index.js",
+    "dev": "node --env-file=.env --import tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "sync-deployments": "cp ../lmsr-amm/deployment/liqp-deployments.json deployment/liqp-deployments.json"
+  },
+  "dependencies": {
+    "viem": "^2.21.0"
+  },
+  "overrides": {
+    "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}
